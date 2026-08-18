@@ -983,7 +983,7 @@ Return ONLY valid JSON: {"summary":"200-300 word recap that ties every section t
         const system = `You are a ${lang} language tutor. Answer concisely for a ${diff} learner. Return valid JSON only: {"reply":"...","difficulty":"...","suggested_exercise":null}`;
         if (OPENROUTER_API_KEY || GITHUB_TOKEN) {
           try {
-            const txt = await callAI([{ role: "system", content: system }, { role: "user", content: body.message || "" }], 0.7, body.provider);
+            const txt = await callAI([{ role: "system", content: system }, { role: "user", content: body.message || "" }], 0.7, body.provider, body.maxTokens || 1024, body.model, body.jsonMode === true);
             try { const j = JSON.parse(txt.replace(/```json\s*|```\s*/g, "").trim()); return json({ reply: j.reply || txt, citations: [], difficulty: j.difficulty || diff, suggested_exercise: j.suggested_exercise || null, mode: "tutor", provider: body.provider || (OPENROUTER_API_KEY ? "openrouter" : "github") }); }
             catch { return json({ reply: txt, citations: [], difficulty: diff, suggested_exercise: null, mode: "tutor", provider: body.provider || (OPENROUTER_API_KEY ? "openrouter" : "github") }); }
           } catch (e) { /* fall through to offline tutor */ }

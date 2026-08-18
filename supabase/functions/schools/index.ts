@@ -66,6 +66,19 @@ async function nextTeacherSeq(schoolId: string): Promise<number> {
   return (count || 0) + 1;
 }
 
+async function nextStudentSeq(schoolId: string): Promise<number> {
+  const { count } = await supabase
+    .from("students")
+    .select("id", { count: "exact", head: true })
+    .eq("school_id", schoolId);
+  return (count || 0) + 1;
+}
+
+function studentLabCode(schoolCode: string, rollHint: string, n: number): string {
+  const r = (rollHint || "").toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 4) || String(n);
+  return `${schoolCode}-${r}`;
+}
+
 async function syncSectionCount(sectionId: string | null): Promise<void> {
   if (!sectionId) return;
   const { count } = await supabase
@@ -207,6 +220,42 @@ Deno.serve(async (req: Request) => {
       const b = await req.json().catch(() => ({}));
       const stats = await importSaras(b?.url || undefined);
       return json({ data: stats });
+    }
+
+    // ----- /join-lab (public: student joins the language lab with school code + lab code) -----
+    if (paths.length === 1 && paths[0] === "join-lab") {
+      if (method !== "POST") return err("Method not allowed", 405);
+      const b = await req.json();
+      const schoolCode = s(b.school_code || b.schoolCode || "").toUpperCase();
+      const labCode = s(b.lab_code || b.labCode || "").toUpperCase();
+      if (!schoolCode || !labCode) return err("school code and lab code required", 400);
+      const { data: school } = await supabase
+        .from("schools").select("id, name").eq("short_code", schoolCode).maybeSingle();
+      if (!school) return err("School not found — check the school CBSE code", 404);
+      const { data: student } = await supabase
+        .from("students")
+        .select("id, name, roll_no, class_id, section_id, is_active")
+        .eq("school_id", school.id)
+        .eq("lab_code", labCode)
+        .maybeSingle();
+      if (!student || !student.is_active) return err("Student code not found for this school — ask your teacher", 404);
+      const { data: cls } = student.class_id
+        ? await supabase.from("school_classes").select("name").eq("id", student.class_id).maybeSingle()
+        : { data: null };
+      const { data: sec } = student.section_id
+        ? await supabase.from("class_sections").select("name").eq("id", student.section_id).maybeSingle()
+        : { data: null };
+      return json({
+        data: {
+          student_id: student.id,
+          name: student.name,
+          roll_no: student.roll_no,
+          class_name: cls?.name || null,
+          section_name: sec?.name || null,
+          school_id: school.id,
+          school_name: school.name,
+        },
+      });
     }
 
     // ----- /schools/:id -----
@@ -362,45 +411,52 @@ Deno.serve(async (req: Request) => {
             if (error) return err(error.message, 500);
             return json({ data: data || [], count: count || 0, page, size });
           }
-          if (method === "POST") {
-            if (!(await isOwner(req, id))) return err("Unauthorized", 401);
-            const b = await req.json();
-            if (!b?.name) return err("name required", 400);
-            if (!b.class_id && !b.section_id) return err("class_id or section_id required", 400);
-            const classId = b.class_id || null;
-            const { data: cls } = classId
-              ? await supabase.from("school_classes").select("id").eq("id", String(classId)).eq("school_id", id).maybeSingle()
-              : { data: null };
-            if (classId && !cls) return err("Class not found in this school", 400);
-            const sectionId = b.section_id ? String(b.section_id) : null;
-            if (sectionId) {
-              const { data: sec } = await supabase
-                .from("class_sections").select("id").eq("id", sectionId).eq("class_id", classId || cls?.id || "").maybeSingle();
-              if (!sec) return err("Section not found in this class", 400);
-            }
-            let roll = s(b.roll_no);
-            if (!roll && sectionId) {
-              const { count } = await supabase.from("students")
-                .select("id", { count: "exact", head: true }).eq("section_id", sectionId).eq("is_active", true);
-              roll = String((count || 0) + 1);
-            }
-            const { data, error } = await supabase.from("students").insert({
-              school_id: id,
-              class_id: classId || cls?.id || null,
-              section_id: sectionId,
-              admission_no: s(b.admission_no) || null,
-              roll_no: roll || null,
-              name: String(b.name).trim(),
-              gender: b.gender || null,
-              date_of_birth: b.date_of_birth || null,
-              admission_date: b.admission_date || null,
-              father_name: b.father_name || null,
-              mother_name: b.mother_name || null,
-              phone: b.phone || null,
-              address: b.address || null,
-              status: b.status || "active",
-              is_active: b.is_active ?? true,
-            }).select().single();
+      if (method === "POST") {
+        if (!(await isOwner(req, id))) return err("Unauthorized", 401);
+        const b = await req.json();
+        if (!b?.name) return err("name required", 400);
+        if (!b.class_id && !b.section_id) return err("class_id or section_id required", 400);
+        const classId = b.class_id || null;
+        const { data: cls } = classId
+          ? await supabase.from("school_classes").select("id").eq("id", String(classId)).eq("school_id", id).maybeSingle()
+          : { data: null };
+        if (classId && !cls) return err("Class not found in this school", 400);
+        const sectionId = b.section_id ? String(b.section_id) : null;
+        if (sectionId) {
+          const { data: sec } = await supabase
+            .from("class_sections").select("id").eq("id", sectionId).eq("class_id", classId || cls?.id || "").maybeSingle();
+          if (!sec) return err("Section not found in this class", 400);
+        }
+        let roll = s(b.roll_no);
+        if (!roll && sectionId) {
+          const { count } = await supabase.from("students")
+            .select("id", { count: "exact", head: true }).eq("section_id", sectionId).eq("is_active", true);
+          roll = String((count || 0) + 1);
+        }
+        const { data: school } = await supabase.from("schools").select("short_code").eq("id", id).single();
+        let labCode = s(b.lab_code);
+        if (!labCode) {
+          const seq = await nextStudentSeq(id);
+          labCode = studentLabCode(school?.short_code || "SCH", roll || "", seq);
+        }
+        const { data, error } = await supabase.from("students").insert({
+          school_id: id,
+          class_id: classId || cls?.id || null,
+          section_id: sectionId,
+          admission_no: s(b.admission_no) || null,
+          roll_no: roll || null,
+          name: String(b.name).trim(),
+          gender: b.gender || null,
+          date_of_birth: b.date_of_birth || null,
+          admission_date: b.admission_date || null,
+          father_name: b.father_name || null,
+          mother_name: b.mother_name || null,
+          phone: b.phone || null,
+          address: b.address || null,
+          lab_code: labCode,
+          status: b.status || "active",
+          is_active: b.is_active ?? true,
+        }).select().single();
             if (error) return err(error.message, 409);
             await syncSectionCount(sectionId);
             return json({ data }, 201);
@@ -445,6 +501,7 @@ Deno.serve(async (req: Request) => {
               ...(b.mother_name !== undefined && { mother_name: b.mother_name ? String(b.mother_name) : null }),
               ...(b.phone !== undefined && { phone: b.phone ? String(b.phone) : null }),
               ...(b.address !== undefined && { address: b.address ? String(b.address) : null }),
+              ...(b.lab_code !== undefined && { lab_code: b.lab_code ? String(b.lab_code).trim().toUpperCase() : null }),
               ...(b.status !== undefined && { status: String(b.status) }),
               ...(b.is_active !== undefined && { is_active: !!b.is_active }),
               ...(b.class_id !== undefined && { class_id: newClassId }),
