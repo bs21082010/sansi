@@ -1032,7 +1032,7 @@ Return ONLY valid JSON: {"summary":"200-300 word recap that ties every section t
           if (inMem) return json({ word, meanings: [inMem.meaning], root: VERBS[word]?.root, derivations: [], pos: inMem.pos });
           return json(null);
         }
-        return json({ word: pick.word, meanings: pick.meanings || [], root: pick.root, derivations: pick.derivations || [], pos: pick.pos });
+        return json({ word: pick.word, meanings: pick.meanings || [], meanings_hi: pick.meanings_hi || [], root: pick.root, derivations: pick.derivations || [], pos: pick.pos });
       }
       if (sp === "compound-split" && method === "POST") {
         const body = await parseBody(req);
