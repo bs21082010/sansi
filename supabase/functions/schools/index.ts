@@ -97,6 +97,18 @@ const LEVEL_MAP: Record<string, string> = {
 
 function s(v: unknown): string { return typeof v === "string" ? v.trim() : ""; }
 
+function normUser(v: unknown): string {
+  return (typeof v === "string" ? v.trim() : "").toLowerCase();
+}
+
+async function usernameTaken(username: string, excludeId?: string): Promise<boolean> {
+  if (!username) return false;
+  let q = supabase.from("school_teachers").select("id").eq("auth_username", username);
+  if (excludeId) q = q.neq("id", excludeId);
+  const { data } = await q.maybeSingle();
+  return !!data;
+}
+
 async function importSaras(sourceUrl?: string): Promise<{ attempted: number; inserted: number; failed: number; error?: string }> {
   const url = sourceUrl || SARAS_SOURCE_URL;
   const res = await fetch(url, { headers: { "Accept": "application/json" } });
@@ -258,6 +270,19 @@ Deno.serve(async (req: Request) => {
       });
     }
 
+    // ----- /resolve-login (public: username or email -> email for Supabase sign-in) -----
+    if (paths.length === 1 && paths[0] === "resolve-login") {
+      if (method !== "POST") return err("Method not allowed", 405);
+      const b = await req.json();
+      const login = s(b.login || b.username || "").toLowerCase();
+      if (!login) return err("username or email required", 400);
+      if (login.includes("@")) return json({ data: { email: b.login, mode: "email" } });
+      const { data: teacher } = await supabase
+        .from("school_teachers").select("email, name").eq("auth_username", login).maybeSingle();
+      if (!teacher || !teacher.email) return err("Username not found — check the spelling", 404);
+      return json({ data: { email: teacher.email, mode: "username", name: teacher.name } });
+    }
+
     // ----- /schools/:id -----
     if (paths.length >= 1) {
       const id = paths[0];
@@ -328,6 +353,47 @@ Deno.serve(async (req: Request) => {
         return err("Method not allowed", 405);
       }
 
+      // ----- /schools/:id/teacher-register (self signup: teacher joins a school roster) -----
+      if (paths.length === 2 && paths[1] === "teacher-register") {
+        if (method !== "POST") return err("Method not allowed", 405);
+        const user = await authUser(req);
+        if (!user) return err("Sign in first to join a school", 401);
+        if (user.accountType !== "teacher") return err("Only teacher accounts can join a school roster", 403);
+        const b = await req.json();
+        if (!b?.name) return err("name required", 400);
+        const { data: school } = await supabase.from("schools").select("short_code, udise_code, name").eq("id", id).maybeSingle();
+        if (!school) return err("School not found", 404);
+        const authUsername = normUser(b.auth_username || b.username);
+        const { data: existing } = await supabase
+          .from("school_teachers").select("*").eq("school_id", id).eq("auth_user_id", user.id).maybeSingle();
+        if (authUsername && (await usernameTaken(authUsername, existing?.id))) {
+          return err("That username is already taken — try another", 409);
+        }
+        if (existing) {
+          const patch: Record<string, unknown> = { name: String(b.name).trim() };
+          if (authUsername) patch.auth_username = authUsername;
+          const { data, error } = await supabase.from("school_teachers").update(patch).eq("id", existing.id).select().single();
+          if (error) return err(error.message, 400);
+          return json({ data });
+        }
+        const schoolCode = school.short_code || (school.udise_code || "SCH").slice(-4);
+        const seq = await nextTeacherSeq(id);
+        const code = teacherCode(schoolCode, b.subject || "T", seq);
+        const { data, error } = await supabase.from("school_teachers").insert({
+          school_id: id,
+          teacher_code: code,
+          name: String(b.name).trim(),
+          email: user.email ?? null,
+          designation: b.designation || "Teacher",
+          subjects: b.subjects || null,
+          status: "active",
+          auth_username: authUsername || null,
+          auth_user_id: user.id,
+        }).select().single();
+        if (error) return err(error.message, 409);
+        return json({ data }, 201);
+      }
+
       // ----- /schools/:id/teachers -----
       if (paths[1] === "teachers") {
         if (paths.length === 2) {
@@ -345,6 +411,10 @@ Deno.serve(async (req: Request) => {
             const schoolCode = school.short_code || (school.udise_code || "SCH").slice(-4);
             const seq = await nextTeacherSeq(id);
             const code = teacherCode(schoolCode, b.subject || b.subjects?.[0] || "T", seq);
+            const authUsername = normUser(b.auth_username || b.username);
+            if (authUsername && (await usernameTaken(authUsername))) {
+              return err("That username is already taken — try another", 409);
+            }
             const { data, error } = await supabase.from("school_teachers").insert({
               school_id: id,
               teacher_code: code,
@@ -356,6 +426,8 @@ Deno.serve(async (req: Request) => {
               qualification: b.qualification || null,
               joining_date: b.joining_date || null,
               status: b.status || "active",
+              auth_username: authUsername || null,
+              auth_user_id: b.auth_user_id || null,
             }).select().single();
             if (error) return err(error.message, 409);
             return json({ data }, 201);
@@ -373,9 +445,16 @@ Deno.serve(async (req: Request) => {
           if (method === "PATCH") {
             if (!(await isOwner(req, id))) return err("Unauthorized", 401);
             const b = await req.json();
-            const allowed = ["name", "email", "phone", "designation", "subjects", "qualification", "joining_date", "status"];
+            const allowed = ["name", "email", "phone", "designation", "subjects", "qualification", "joining_date", "status", "auth_username"];
             const patch: Record<string, unknown> = {};
             for (const k of allowed) if (k in b) patch[k] = b[k] ?? null;
+            if ("auth_username" in b) {
+              patch.auth_username = normUser(b.auth_username);
+              const uname = patch.auth_username as string;
+              if (uname && (await usernameTaken(uname, teacherId))) {
+                return err("That username is already taken — try another", 409);
+              }
+            }
             if (!Object.keys(patch).length) return err("nothing to update", 400);
             const { data, error } = await supabase.from("school_teachers").update(patch).eq("id", teacherId).eq("school_id", id).select().single();
             if (error) return err(error.message, 400);
